@@ -33,6 +33,9 @@ mkdir -p "$CONF_DIR"
 OPENSSL_ARGS=(-aes-256-cbc -salt -pbkdf2 -iter 600000 -md sha256)
 
 die() { echo "tkt: $*" >&2; exit 1; }
+# GNU stat(리눅스·윈도우 Git Bash)의 -f는 파일 시스템 정보를 찍고 실패한다. 그래서 GNU의 -c를 먼저 부른다(맥의 stat은 -c를 몰라 바로 실패한다).
+mtime_of() { stat -c %y "$1" 2>/dev/null || stat -f %Sm "$1" 2>/dev/null; }
+perms_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null || echo 600; }
 sha256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 | awk '{print $1}'; else sha256sum | awk '{print $1}'; fi; }
 
 # 임시파일: 실행마다 전용 0700 작업 폴더(WORK) 안에 만들고 종료 시 폴더째 지운다.
@@ -120,7 +123,9 @@ pass_get() {
   fi
   if command -v powershell.exe >/dev/null 2>&1; then
     [ -f "$CONF_DIR/passphrase.dpapi" ] || return 1
-    powershell.exe -NoProfile -Command "\$s = Get-Content -Raw '$(win_path "$CONF_DIR/passphrase.dpapi")' | ConvertTo-SecureString; [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR(\$s))" 2>/dev/null | tr -d '\r'
+    # PowerShell 7에서 띄운 셸은 PSModulePath가 7의 것이라 5.1(powershell.exe)이 보안 모듈을 못 싣는다(#8)
+    # Set-Content가 붙인 끝 줄바꿈을 떼고 넘긴다. 그대로 넘기면 ConvertTo-SecureString이 형식 오류로 실패한다.
+    env -u PSModulePath powershell.exe -NoProfile -Command "\$s = (Get-Content -Raw '$(win_path "$CONF_DIR/passphrase.dpapi")').Trim() | ConvertTo-SecureString; [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR(\$s))" 2>/dev/null | tr -d '\r'
     return
   fi
   [ -f "$CONF_DIR/passphrase" ] && { cat "$CONF_DIR/passphrase"; return; }
@@ -136,7 +141,8 @@ pass_set() {
     printf '%s' "$1" | secret-tool store --label=tikeytaka service tikeytaka; return
   fi
   if command -v powershell.exe >/dev/null 2>&1; then
-    TKT_P="$1" powershell.exe -NoProfile -Command "ConvertTo-SecureString -String \$env:TKT_P -AsPlainText -Force | ConvertFrom-SecureString | Set-Content -Path '$(win_path "$CONF_DIR/passphrase.dpapi")'"; return
+    # TKT_P는 env 앞에 둔다. env 뒤에 적으면 볼트 암호가 프로세스 목록에 보인다.
+    TKT_P="$1" env -u PSModulePath powershell.exe -NoProfile -Command "ConvertTo-SecureString -String \$env:TKT_P -AsPlainText -Force | ConvertFrom-SecureString | Set-Content -Path '$(win_path "$CONF_DIR/passphrase.dpapi")'"; return
   fi
   [ "${TKT_ALLOW_FILE_FALLBACK:-}" = "1" ] || die "OS 비밀 저장소가 없습니다. 평문 파일 폴백을 쓰려면 TKT_ALLOW_FILE_FALLBACK=1 로 재실행하세요 (보안 저하 — 볼트 암호가 파일로 저장됨)."
   printf '%s' "$1" > "$CONF_DIR/passphrase"; chmod 600 "$CONF_DIR/passphrase"
@@ -184,7 +190,7 @@ vault_locate() {
   fi
   if [ -f "$MIRROR" ] && readable "$MIRROR"; then
     VAULT_SRC="$MIRROR"; VAULT_STATE=mirror
-    echo "tkt: 정본($VAULT) 접근 불가(샌드박스·TCC·iCloud) — 로컬 미러($(stat -f %Sm "$MIRROR" 2>/dev/null || stat -c %y "$MIRROR" 2>/dev/null) 시점)로 읽습니다. 쓰기는 정본이 읽히는 터미널에서." >&2
+    echo "tkt: 정본($VAULT) 접근 불가(샌드박스·TCC·iCloud) — 로컬 미러($(mtime_of "$MIRROR") 시점)로 읽습니다. 쓰기는 정본이 읽히는 터미널에서." >&2
   fi
 }
 need_vault() {  # $1: r(읽기 — 미러 폴백 허용) | w(쓰기 — 정본 필수). 부재면 1 반환(호출부가 안내), 접근불가면 즉시 중단.
@@ -257,7 +263,7 @@ vault_set_entry() {  # $1 svc, $2 val
 }
 
 read_tty_secret() {  # $1 프롬프트 → 전역 REPLY_SECRET
-  [ -r /dev/tty ] && [ -w /dev/tty ] || die "터미널이 필요합니다 — 별도 터미널에서 직접 실행하세요."
+  { : < /dev/tty > /dev/tty; } 2>/dev/null || die "터미널이 필요합니다 — 별도 터미널에서 직접 실행하세요."
   printf '%s' "$1" > /dev/tty
   IFS= read -rs REPLY_SECRET < /dev/tty
   printf '\n' > /dev/tty
@@ -272,7 +278,14 @@ case "$cmd" in
       if [ -f "$VAULT" ]; then
         tmp="$(mktmp)"
         if dec_file "$VAULT" "$tmp" && validate_plain "$tmp"; then
-          pin_vault_dir; echo "이미 셋업됨. 볼트: $VAULT"; exit 0
+          pin_vault_dir; echo "이미 셋업됨. 볼트: $VAULT"
+          # 처음 셋업을 AI가 했으면 암호를 본 사람이 없다. 사람이 터미널에서 다시 실행하면 물어보고 그 화면에만 보여 준다
+          if [ -t 0 ] && [ -t 1 ]; then
+            printf '볼트 암호를 이 화면에 보여 줄까요? 다른 기기를 연결할 때 필요합니다. [y/N] '
+            IFS= read -r -t 60 a || a=""  # AI 도구가 붙인 가짜 터미널에서 끝없이 기다리지 않게
+            case "$a" in y|Y) echo "아래 암호를 암호 관리자에 보관하세요:" > /dev/tty; printf '%s\n' "$PASS" > /dev/tty ;; esac
+          fi
+          exit 0
         fi
         echo "저장된 암호로 현재 볼트를 열 수 없습니다 (다른 볼트/손상). 올바른 암호를 입력하세요." >&2
         read_tty_secret "볼트 암호: "
@@ -295,10 +308,12 @@ case "$cmd" in
       body="$(mktmp)"; vault_commit "$body" ""
       pass_set "$PASS"; pin_vault_dir
       echo "새 볼트 생성 완료: $VAULT"
-      if [ -w /dev/tty ]; then
+      # -w는 터미널이 없어도 참이다. 실제로 열어 봐야 안다(못 열면 셋업이 끝났는데도 종료값 1로 끝난다)
+      if { : > /dev/tty; } 2>/dev/null; then
         { echo "⚠️  다른 기기 연결 시 필요합니다. 아래 암호를 암호 관리자에 보관하세요:"; echo "$PASS"; } > /dev/tty
       else
-        echo "⚠️  볼트 암호가 생성되어 OS 저장소에 등록됐습니다. 다른 기기 연결 전에 터미널에서 'tkt init'을 실행해 암호를 확인·보관하세요." >&2
+        echo "⚠️  볼트 암호가 생성되어 OS 저장소에 등록됐습니다. 다른 기기 연결 전에 터미널에서 아래 줄을 실행해 암호를 확인·보관하세요." >&2
+        echo "  bash \"$(CDPATH= cd "$(dirname "$0")" && pwd)/$(basename "$0")\" init" >&2
       fi
     fi ;;
   set)
@@ -380,7 +395,7 @@ case "$cmd" in
       if [ "$found" = 1 ] && [ "$cur" = "$val" ] && [ "$dup" = 0 ]; then continue; fi
       changed=$((changed+1))
       if [ "$check" = "--check" ]; then echo "would update: $f :: $var"; continue; fi
-      perms="$(stat -f %Lp "$f" 2>/dev/null || stat -c %a "$f" 2>/dev/null || echo 600)"
+      perms="$(perms_of "$f")"
       tmp="$(mktmp "$(dirname "$f")")"
       done_one=0
       while IFS= read -r line || [ -n "$line" ]; do
@@ -425,8 +440,9 @@ case "$cmd" in
     DECL="$(mktmp)"
     for d in "${SEARCH[@]}"; do
       [ -f "$d/keys.json" ] || continue
-      python3 - "$d" <<'PY' >> "$DECL" || die "keys.json 파싱 실패: $d/keys.json"
+      python3 -I -X utf8 - "$d" <<'PY' >> "$DECL" || die "keys.json 파싱 실패: $d/keys.json"
 import json, os, sys
+sys.stdout.reconfigure(newline="\n")  # 윈도우 파이썬이 붙이는 \r 이 마지막 칸에 섞이지 않게
 d = sys.argv[1]
 name = os.path.basename(os.path.realpath(d))
 try:
@@ -473,7 +489,7 @@ PY
     echo "볼트: $VAULT"
     [ -f "$VAULT_PATH_FILE" ] && echo "경로 고정: $(cat "$VAULT_PATH_FILE")" || echo "경로 고정: (아직 — init에서 확정)"
     echo "매핑: $MAP"
-    if [ -f "$MIRROR" ]; then echo "미러: $MIRROR ($(stat -f %Sm "$MIRROR" 2>/dev/null || stat -c %y "$MIRROR" 2>/dev/null))"; else echo "미러: (아직 — 정본이 읽히는 곳에서 list 1회 실행 시 생성)"; fi ;;
+    if [ -f "$MIRROR" ]; then echo "미러: $MIRROR ($(mtime_of "$MIRROR"))"; else echo "미러: (아직 — 정본이 읽히는 곳에서 list 1회 실행 시 생성)"; fi ;;
   doctor)
     # 각 실패 지점을 단계별로 분리 판정 — "볼트 안 열림"의 원인을 한 번에 특정한다.
     FAILED=0
@@ -492,7 +508,7 @@ PY
         if [ "$(head -c 8 "$VAULT" 2>/dev/null)" != "Salted__" ]; then
           FAILED=1; echo "FAIL 볼트 매직 불일치(openssl 암호문 아님) — iCloud 충돌 사본/절단 파일 의심"
         else
-          echo "ok   볼트 읽기 + Salted__ 매직 ($(wc -c < "$VAULT" | tr -d ' ')바이트, mtime $(stat -f %Sm "$VAULT" 2>/dev/null || stat -c %y "$VAULT" 2>/dev/null))"
+          echo "ok   볼트 읽기 + Salted__ 매직 ($(wc -c < "$VAULT" | tr -d ' ')바이트, mtime $(mtime_of "$VAULT"))"
         fi ;;
       missing)
         FAILED=1; echo "FAIL 볼트 없음 (폴더/상위는 접근 가능) — 이 기기에서 'tkt init' 미실행이거나 vault.path/TIKEYTAKA_DIR 경로가 다름" ;;
@@ -521,7 +537,7 @@ PY
     case "$VAULT_STATE" in
       ok) if [ -f "$MIRROR" ] && cmp -s "$VAULT" "$MIRROR"; then echo "ok   미러 정본과 동일 ($MIRROR)"
           else FAILED=1; echo "FAIL 미러 없음/불일치 — 정상 환경인데 갱신 실패: $MIRROR 쓰기 권한 확인"; fi ;;
-      mirror) echo "ok   미러 사용 중 ($(stat -f %Sm "$MIRROR" 2>/dev/null || stat -c %y "$MIRROR" 2>/dev/null) 시점 — 정본보다 오래됐을 수 있음)" ;;
+      mirror) echo "ok   미러 사용 중 ($(mtime_of "$MIRROR") 시점 — 정본보다 오래됐을 수 있음)" ;;
       *) echo "     미러 없음 ($MIRROR)" ;;
     esac
     if [ -f "$MAP" ] && [ -s "$MAP" ]; then echo "ok   매핑 $(grep -c . "$MAP" | tr -d ' ')건 ($MAP)"; else echo "     매핑 없음 ($MAP)"; fi
