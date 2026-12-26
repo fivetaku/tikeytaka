@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.1 — 2026-12-27
+- **Fix: on Windows, reading or saving the vault passphrase failed when the shell was started from PowerShell 7 (#8).** (PowerShell 7에서 띄운 셸에서 볼트 암호를 못 읽던 문제) Both `powershell.exe` calls now drop the inherited `PSModulePath`. The passphrase still travels only through the environment, never through argv.
+- **Fix: on Windows the vault could not be opened after first-time setup.** The saved passphrase ends with a line break, and Windows PowerShell refused it in our test. `tkt` now removes it when reading, so vaults set up with an earlier version open too. Checked on a GitHub-hosted Windows machine from first setup to `tkt sync` and `tkt doctor`, in Git Bash started normally, from PowerShell 7 and from Windows PowerShell 5.1.
+- **Fix: `tkt sync` did not work on Windows and Linux.** It read the permissions of each `.env` file with a macOS-only `stat` option, so on GNU systems it stopped before writing any key. The times shown by `tkt where` and `tkt doctor` were garbled there for the same reason.
+- Fix: `tkt init` without a terminal (for example from an AI tool's shell) created the vault but ended with exit code 1 and skipped the reminder to keep the passphrase. It now ends with 0 and prints the reminder with the exact command to run.
+- Fix: on Windows `tkt requires` printed a stray carriage return after each link, and an empty link for keys that have none.
+- First-run setup and `tkt requires` no longer load Python files from your working folder (`python3 -I -X utf8`).
+- `tkt init` in a terminal now offers to show the vault passphrase again when the vault is already set up. The reminder printed after an AI-run setup told you to do this, but it only said "already set up". Nothing is shown without a terminal.
+- Fix: `tkt setp` without a terminal now prints its own guidance instead of a system error.
+
 ## 0.8.0 — 2026-11-23
 - Runs on Codex too with the same skills (Codex에서도 같은 스킬로 동작). The `/tikeytaka` router procedure moved from the command into `skills/tikeytaka/SKILL.md`; the command is now a thin wrapper (first-run setup + hand-off). Every skill carries a one-line note for reading `${CLAUDE_PLUGIN_ROOT}` on Codex. The first-run setup script does nothing on Codex.
 

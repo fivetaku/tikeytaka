@@ -42,7 +42,7 @@ mkdir -p "$MARKER_DIR"
 # assistant turns and JSON structure, which are ASCII-heavy and would skew to English).
 detect_lang() {
   command -v python3 >/dev/null 2>&1 || { echo en; return; }
-  python3 - "$CONFIG_DIR/projects" 2>/dev/null <<'PY' || echo en
+  python3 -I -X utf8 - "$CONFIG_DIR/projects" 2>/dev/null <<'PY' || echo en
 import sys, os, glob, json
 base = sys.argv[1]
 try:

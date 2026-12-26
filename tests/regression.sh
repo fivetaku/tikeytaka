@@ -3,7 +3,7 @@
 # 사용: bash tests/regression.sh   (실볼트·키체인 무접촉)
 set -u
 TKT="$(cd "$(dirname "$0")/.." && pwd)/bin/tkt"
-WORK="$(mktemp -d)"
+WORK="$(mktemp -d)" || exit 1
 export TIKEYTAKA_DIR="$WORK/vault"
 export TKT_PASSPHRASE_FILE="$WORK/pass"
 export HOME_REAL="$HOME"
@@ -13,7 +13,13 @@ PASS_N=0; FAIL_N=0
 ok()   { PASS_N=$((PASS_N+1)); echo "  ok  - $1"; }
 fail() { FAIL_N=$((FAIL_N+1)); echo "  FAIL - $1"; }
 check() { if eval "$2"; then ok "$1"; else fail "$1"; fi; }
-vault_sha() { shasum -a 256 "$TIKEYTAKA_DIR/secrets.enc" | awk '{print $1}'; }
+skip() { echo "  skip - $1"; }
+sha() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi; }
+vault_sha() { sha "$TIKEYTAKA_DIR/secrets.enc" | awk '{print $1}'; }
+# 윈도우(Git Bash)에서는 chmod 가 먹지 않는다 — 권한에 기대는 시험은 실제로 먹는지 보고 돌린다
+PROBE="$WORK/perm.probe"; : > "$PROBE"
+chmod 600 "$PROBE"; [ "$(stat -c %a "$PROBE" 2>/dev/null || stat -f %Lp "$PROBE")" = 600 ] && MODE_OK=1 || MODE_OK=0
+chmod 000 "$PROBE"; if cat "$PROBE" >/dev/null 2>&1; then DENY_OK=0; else DENY_OK=1; fi
 
 echo "# 1. 기본 라운드트립"
 bash "$TKT" set svc-a AAAA111 >/dev/null 2>&1
@@ -61,8 +67,8 @@ bash "$TKT" sync >/dev/null 2>&1
 check ".env 값 갱신" 'grep -q "^FOO=STDIN-VAL-99$" "$E"'
 check "중복 FOO= 한 줄로 정규화" '[ "$(grep -c "^FOO=" "$E")" = "1" ]'
 check "무관 변수 보존" 'grep -q "^BAR=keep$" "$E"'
-PERM="$(stat -f %Lp "$E" 2>/dev/null || stat -c %a "$E")"
-check "0600 권한 보존" '[ "$PERM" = "600" ]'
+PERM="$(stat -c %a "$E" 2>/dev/null || stat -f %Lp "$E")"
+if [ "$MODE_OK" = 1 ]; then check "0600 권한 보존" '[ "$PERM" = "600" ]'; else skip "0600 권한 보존 — 이 파일 시스템은 권한을 지키지 않음"; fi
 bash "$TKT" set svc-d 'abc\ndef' >/dev/null 2>&1
 bash "$TKT" sync >/dev/null 2>&1
 check '백슬래시 값 리터럴 유지(행 분리 없음)' 'grep -qF "FOO=abc\ndef" "$E" && [ "$(wc -l < "$E" | tr -d " ")" = "2" ]'
@@ -121,6 +127,7 @@ check "doctor 정상 상태 exit 0" 'bash "$TKT" doctor >/dev/null 2>&1'
 mirror_of() { bash "$TKT" where 2>/dev/null | sed -n 's/^미러: \(.*\.enc\) (.*/\1/p'; }
 MIR="$(mirror_of)"
 check "정상 읽기 후 미러 생성(정본과 동일 암호문)" '[ -n "$MIR" ] && cmp -s "$TIKEYTAKA_DIR/secrets.enc" "$MIR"'
+if [ "$DENY_OK" = 1 ]; then
 chmod 000 "$TIKEYTAKA_DIR/secrets.enc"
 OUT_PERM="$(bash "$TKT" get svc-doc 2>"$WORK/perm.err")"
 check "읽기불가 볼트 + 미러 → 미러로 읽기 성공" '[ "$OUT_PERM" = "DOCVAL1" ]'
@@ -132,6 +139,7 @@ check "읽기불가 볼트 + 미러 없음 → '읽을 수 없음' 보고" 'echo
 check "읽기불가 볼트 + 미러 없음 → '암호 불일치'로 오보하지 않음" '! echo "$ERR_PERM" | grep -q "암호 불일치"'
 check "읽기불가 볼트 + 미러 없음 → '볼트 없음'으로 오보하지 않음" '! echo "$ERR_PERM" | grep -q "볼트 없음"'
 mv "$WORK/mir.bak" "$MIR"; chmod 600 "$TIKEYTAKA_DIR/secrets.enc"
+else skip "읽기불가 볼트 6건 — chmod 로 읽기를 막을 수 없는 환경"; fi
 cp "$TIKEYTAKA_DIR/secrets.enc" "$WORK/doc.good"
 echo "GARBAGE-NOT-CIPHER" > "$TIKEYTAKA_DIR/secrets.enc"
 ERR_MAGIC="$(bash "$TKT" get svc-doc 2>&1 >/dev/null)"
@@ -157,6 +165,7 @@ check "등록된 키를 ok로 보고" 'echo "$REQ_OUT" | grep -q "^ok   p-one ::
 check "미등록 필수 키를 MISSING + 발급링크로 보고" 'echo "$REQ_OUT" | grep -q "MISSING p-one :: absent-required → ABSENT_KEY  (발급: https://example.com/get)"'
 check "미등록 선택 키는 opt로 분리 보고" 'echo "$REQ_OUT" | grep -q "^opt  p-two :: absent-optional 미등록 (선택 항목)"'
 check "필수 미등록 시 exit 4" '[ "$REQ_RC" = "4" ]'
+check "링크가 없는 키에는 발급 안내를 붙이지 않음 + 줄 끝에 \\r 없음" 'echo "$REQ_OUT" | grep -q "absent-optional 미등록 (선택 항목)$" && ! printf "%s" "$REQ_OUT" | grep -q "$(printf "\r")"'
 check "집계 라인 정확(3건/1건/1건)" 'echo "$REQ_OUT" | grep -q "선언 3건, 필수 미등록 1건, 선택 미등록 1건"'
 REQ_OK="$(bash "$TKT" requires "$PLUGDIR/p-none" 2>&1)"; REQ_OK_RC=$?
 check "선언 없는 경로만 주면 exit 0" '[ "$REQ_OK_RC" = "0" ]'
@@ -224,6 +233,19 @@ bash "$TKT" set leak-svc CANARY-LEAK-SYNCFAIL >/dev/null 2>&1
 PATH="$FAKEBIN:$PATH" bash "$TKT" sync >/dev/null 2>&1; RC=$?
 check "실패 종료(sync 중 chmod 실패) exit!=0 + .env 옆 잔여물 0" '[ "$RC" != "0" ] && [ "$(leaks)" = "0" ]'
 check "실패한 sync는 .env 원본을 바꾸지 않음" 'grep -q "^LEAK_KEY=CANARY-LEAK-19$" "$LEAKENV/.env"'
+# GNU stat(리눅스·윈도우) 흉내 — 맥 모양 인자(-f %Lp)를 받으면 파일 시스템 정보를 찍고 실패한다
+GNUBIN="$WORK/gnubin"; mkdir -p "$GNUBIN"
+cat > "$GNUBIN/stat" <<'E'
+#!/bin/sh
+case "$1" in
+  -c) if [ "$2" = %a ]; then echo 600; else echo "2026-12-27 00:00:00.000000000 +0900"; fi ;;
+  *) echo "  File: \"$3\""; echo "    ID: 0 Namelen: 255 Type: ext2/ext3"; exit 1 ;;
+esac
+E
+chmod +x "$GNUBIN/stat"
+PATH="$GNUBIN:$PATH" bash "$TKT" sync >/dev/null 2>&1; RC=$?
+check "GNU stat 환경에서도 sync가 .env 에 값을 넣음" '[ "$RC" = "0" ] && grep -q "^LEAK_KEY=CANARY-LEAK-SYNCFAIL$" "$LEAKENV/.env"'
+check "GNU stat 환경의 doctor 는 볼트 시각을 한 줄로 찍음" 'PATH="$GNUBIN:$PATH" bash "$TKT" doctor 2>/dev/null | grep -q "mtime 2026-12-27 00:00:00"'
 # 신호 종료 — openssl 을 느리게 감싸 복호화·암호화 도중에 TERM/INT 를 보낸다
 mv "$FAKEBIN/stat" "$WORK/stat.off"
 REAL_OSSL="$(command -v openssl)"
@@ -240,9 +262,52 @@ set +m
 check "중단된 set은 볼트를 바꾸지 않음" '! bash "$TKT" get leak-sig >/dev/null 2>&1'
 export HOME="$HOME_REAL"
 
+echo "# 14-2. 터미널이 없을 때와 있을 때 — setp 안내, 이미 셋업된 볼트의 암호 다시 보기"
+printf 'tty-pass-1' > "$WORK/pass9"; chmod 600 "$WORK/pass9"
+OLD_DIR="$TIKEYTAKA_DIR"; OLD_PASS="$TKT_PASSPHRASE_FILE"
+export TIKEYTAKA_DIR="$WORK/vault5" TKT_PASSPHRASE_FILE="$WORK/pass9"
+bash "$TKT" set svc-tty V1 >/dev/null 2>&1
+if python3 -I -c "import os, pty; os.setsid" 2>/dev/null; then
+NOTTY="$(python3 -I -X utf8 - "$TKT" <<'PY' 2>&1
+import subprocess, sys
+for args in (["setp", "svc-tty"], ["init"]):
+    r = subprocess.run(["bash", sys.argv[1], *args], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", start_new_session=True)
+    print(args[0], r.returncode, (r.stdout + r.stderr).strip().replace("\n", " "))
+PY
+)"
+check "터미널 없는 setp → 준비된 안내(시스템 오류 아님)" 'echo "$NOTTY" | grep -q "^setp 1 tkt: 터미널이 필요합니다"'
+check "터미널 없는 init 재실행 → 묻지 않고 암호도 안 보임" 'echo "$NOTTY" | grep -q "^init 0 이미 셋업됨" && ! echo "$NOTTY" | grep -q "보여 줄까요\|tty-pass-1"'
+TTY_OUT="$(python3 -I -X utf8 - "$TKT" <<'PY' 2>&1
+import os, pty, sys
+for answer in (b"n\n", b"y\n"):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvp("bash", ["bash", sys.argv[1], "init"])
+    out, sent = b"", False
+    while True:
+        try:
+            b = os.read(fd, 4096)
+        except OSError:
+            break
+        if not b:
+            break
+        out += b
+        if not sent and b"[y/N]" in out:
+            os.write(fd, answer)
+            sent = True
+    os.waitpid(pid, 0)
+    print(answer.decode().strip(), "물음" if sent else "안 물음", "암호 보임" if b"tty-pass-1" in out else "암호 안 보임")
+PY
+)"
+check "터미널에서 init 재실행 → n 이면 암호를 안 보여 줌" 'echo "$TTY_OUT" | grep -q "^n 물음 암호 안 보임"'
+check "터미널에서 init 재실행 → y 면 암호를 보여 줌" 'echo "$TTY_OUT" | grep -q "^y 물음 암호 보임"'
+else skip "터미널 4건 — 가짜 터미널(pty)을 만들 수 없는 환경"; fi
+export TIKEYTAKA_DIR="$OLD_DIR" TKT_PASSPHRASE_FILE="$OLD_PASS"
+
 echo "# 15. verify 레시피 패턴 — 키가 ps(argv)에 안 보임 (skills/verify)"
 CAN="CANARY-VERIFY-$$"
 pscap() { local i=0; while [ "$i" -lt 15 ]; do ps -axo command= 2>/dev/null; sleep 0.1; i=$((i+1)); done; }
+if ps -axo command= >/dev/null 2>&1; then
 # 대조군: -H 로 직접 넘기면 ps 에 보여야 한다(표본 수집이 실제로 동작하는지 확인)
 curl -s -m 3 --noproxy "*" -o /dev/null -H "Authorization: Bearer $CAN-H" http://10.255.255.1/x & CP=$!
 pscap > "$WORK/ps.ctl"; wait "$CP" 2>/dev/null
@@ -250,6 +315,7 @@ check "대조군: -H 직접 전달은 ps 에 노출됨(표본 수집 동작)" 'g
 printf 'url = "http://10.255.255.1/x"\nheader = "Authorization: Bearer %s"\n' "$CAN" | curl -s -m 3 --noproxy "*" -o /dev/null --config - & CP=$!
 pscap > "$WORK/ps.cfg"; wait "$CP" 2>/dev/null
 check "레시피: printf | curl --config - 는 ps 에 키 미노출" '! grep -q "$CAN" "$WORK/ps.cfg"'
+else skip "ps 노출 2건 — 다른 프로세스의 명령줄을 보여 주는 ps 가 없음"; fi
 check "레시피 문서에 쿼리 키(?key=) 프로브 없음" '! grep -q "?key=K" "$(dirname "$TKT")/../skills/verify/SKILL.md"'
 
 echo "# 16. doctor 위생 블록 — 평문 잔여물·위험 설정 보고(읽기 전용)"
@@ -266,8 +332,8 @@ check "shell.env 에 비밀이 있으면 WARN" 'bash "$TKT" doctor 2>/dev/null |
 export HOME="$HOME_REAL"
 
 # 테스트 볼트들의 미러 정리 (경로 해시별 파일 — 실사용 미러는 경로가 달라 건드리지 않음)
-for d in "$WORK/vault" "$WORK/vault2" "$WORK/vault3" "$WORK/vault4" "$FAKEHOME/.tikeytaka"; do
-  h="$(printf '%s' "$d/secrets.enc" | shasum -a 256 | cut -c1-16)"; rm -f "$HOME/.config/tikeytaka/mirror/$h.enc"
+for d in "$WORK/vault" "$WORK/vault2" "$WORK/vault3" "$WORK/vault4" "$WORK/vault5" "$FAKEHOME/.tikeytaka"; do
+  h="$(printf '%s' "$d/secrets.enc" | sha | cut -c1-16)"; rm -f "$HOME/.config/tikeytaka/mirror/$h.enc"
 done
 
 echo
